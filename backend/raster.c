@@ -77,6 +77,7 @@ INTERNAL void zint_test_raster_set_fail(const int id, const int at) {
 #define RAST_FAIL_ID_DOTTY_SCALED   6
 #define RAST_FAIL_ID_PIXELBUF       7
 #define RAST_FAIL_ID_SCALED         8
+#define RAST_FAIL_ID_DOTTY_DISCS    9
 
 #define rast_malloc(id, sz) (raster_fail_at > 0 && raster_fail_id == (id) && --raster_fail_at == 0 \
                                 ? NULL : malloc(sz))
@@ -89,6 +90,7 @@ INTERNAL void zint_test_raster_set_fail(const int id, const int at) {
 #define raster_malloc_dotty_scaled(sz, psz) raster_malloc(RAST_FAIL_ID_DOTTY_SCALED, sz, psz)
 #define raster_malloc_pixelbuf(sz, psz)     raster_malloc(RAST_FAIL_ID_PIXELBUF, sz, psz)
 #define raster_malloc_scaled(sz, psz)       raster_malloc(RAST_FAIL_ID_SCALED, sz, psz)
+#define raster_malloc_dotty_discs(sz, psz)  raster_malloc(RAST_FAIL_ID_DOTTY_DISCS, sz, psz)
 
 #else
 
@@ -102,6 +104,7 @@ INTERNAL void zint_test_raster_set_fail(const int id, const int at) {
 #define raster_malloc_dotty_scaled(sz, psz) raster_malloc(sz, psz)
 #define raster_malloc_pixelbuf(sz, psz)     raster_malloc(sz, psz)
 #define raster_malloc_scaled(sz, psz)       raster_malloc(sz, psz)
+#define raster_malloc_dotty_discs(sz, psz)  raster_malloc(sz, psz)
 
 #endif
 
@@ -558,21 +561,124 @@ static void draw_string(unsigned char *pixelbuf, const unsigned char input_strin
     }
 }
 
-/* Draw disc using x² + y² <= r² */
-static void draw_circle(unsigned char *pixelbuf, const int image_width, const int image_height,
-            const int x0, const int y0, const float radius, const char fill) {
-    int x, y;
-    const int radius_i = (int) radius;
-    const int radius_squared = radius_i * radius_i;
+/* Draw a disc of radius `radius` (using x² + y² <= r²) centred on each set module, painting each pixel once.
+   Drawing each disc separately costs O(dots * r²), and when `dot_size` > 1 neighbouring discs overlap, so the
+   same pixels get painted many times over. Instead fill one pixel row at a time: add the horizontal span of every
+   disc crossing the row to a start/end count array, then paint the pixels whose count is non-zero (or, if only one
+   row of discs crosses it, paint its spans directly). This costs O(pixels + spans) and gives the same pixels.
+   Returns 0 on `malloc()` failure */
+static int draw_dotty_discs(const struct zint_symbol *symbol, unsigned char *pixelbuf, const int image_width,
+            const int image_height, const float scaler, const int xoffset_si, const int yoffset_si,
+            const float dot_offset_s, const int radius, const size_t prev_size, const int fill) {
+    const int rows = symbol->rows;
+    const int width = symbol->width;
+    int *cxs; /* x-centres of the set modules, row by row */
+    int *row_starts; /* `rows + 1` offsets into `cxs` */
+    int *cys; /* y-centre of each row */
+    int *half_widths; /* `radius + 1` half-widths of the disc at vertical distances 0 to `radius` */
+    int *counts; /* `image_width + 1` span start/end counts for the current pixel row */
+    size_t count;
+    int r, i, n, x, y, dy, hw, r_lo, r_hi;
 
-    for (y = -radius_i; y <= radius_i; y++) {
-        const int y_squared = y * y;
-        for (x = -radius_i; x <= radius_i; x++) {
-            if (x * x + y_squared <= radius_squared) {
-                draw_pt(pixelbuf, image_width, image_height, x0 + x, y0 + y, fill);
+    count = (size_t) rows * width + (rows + 1) + rows + (radius + 1) + (image_width + 1);
+    if (!(cxs = (int *) raster_malloc_dotty_discs(sizeof(int) * count, prev_size))) {
+        return 0;
+    }
+    row_starts = cxs + (size_t) rows * width;
+    cys = row_starts + rows + 1;
+    half_widths = cys + rows;
+    counts = half_widths + radius + 1;
+
+    n = 0;
+    for (r = 0; r < rows; r++) {
+        row_starts[r] = n;
+        cys[r] = (int) (r * scaler + yoffset_si + dot_offset_s);
+        for (i = 0; i < width; i++) {
+            if (z_module_is_set(symbol, r, i)) {
+                cxs[n++] = (int) (i * scaler + xoffset_si + dot_offset_s);
             }
         }
     }
+    row_starts[rows] = n;
+
+    /* Largest `hw` with hw² + dy² <= radius² */
+    hw = radius;
+    for (dy = 0; dy <= radius; dy++) {
+        while (hw * hw + dy * dy > radius * radius) {
+            hw--;
+        }
+        half_widths[dy] = hw;
+    }
+
+    memset(counts, 0, sizeof(int) * (image_width + 1));
+    /* Rows `r_lo` to `r_hi - 1` have discs crossing pixel row `y` (`cys` ascending) */
+    r_lo = r_hi = 0;
+    for (y = 0; y < image_height; y++) {
+        int have_span = 0;
+        while (r_lo < rows && cys[r_lo] + radius < y) {
+            r_lo++;
+        }
+        while (r_hi < rows && cys[r_hi] - radius <= y) {
+            r_hi++;
+        }
+        if (r_hi - r_lo == 1) {
+            /* Only one row of discs crosses this pixel row, and its spans are in ascending order, so paint them
+               directly, skipping any part already painted (the usual case when `dot_size` <= 1) */
+            unsigned char *pb = pixelbuf + (size_t) y * image_width;
+            int painted_to = 0; /* Pixels before this already painted */
+            dy = y > cys[r_lo] ? y - cys[r_lo] : cys[r_lo] - y;
+            hw = half_widths[dy];
+            for (i = row_starts[r_lo]; i < row_starts[r_lo + 1]; i++) {
+                int x0 = cxs[i] - hw;
+                int x1 = cxs[i] + hw;
+                if (x0 < painted_to) {
+                    x0 = painted_to;
+                }
+                if (x1 >= image_width) {
+                    x1 = image_width - 1;
+                }
+                if (x0 <= x1) {
+                    memset(pb + x0, fill, x1 - x0 + 1);
+                    painted_to = x1 + 1;
+                }
+            }
+            continue;
+        }
+        for (r = r_lo; r < r_hi; r++) {
+            dy = y > cys[r] ? y - cys[r] : cys[r] - y;
+            hw = half_widths[dy];
+            for (i = row_starts[r]; i < row_starts[r + 1]; i++) {
+                int x0 = cxs[i] - hw;
+                int x1 = cxs[i] + hw;
+                if (x0 < 0) {
+                    x0 = 0;
+                }
+                if (x1 >= image_width) {
+                    x1 = image_width - 1;
+                }
+                if (x0 <= x1) {
+                    counts[x0]++;
+                    counts[x1 + 1]--;
+                    have_span = 1;
+                }
+            }
+        }
+        if (have_span) {
+            unsigned char *pb = pixelbuf + (size_t) y * image_width;
+            int run = 0;
+            for (x = 0; x < image_width; x++) {
+                run += counts[x];
+                counts[x] = 0;
+                if (run) {
+                    pb[x] = fill;
+                }
+            }
+            counts[image_width] = 0;
+        }
+    }
+
+    free(cxs);
+    return 1;
 }
 
 /* Helper for `draw_mp_circle()` to draw horizontal filler lines within disc */
@@ -589,8 +695,8 @@ static void draw_mp_circle_lines(unsigned char *pixelbuf, const int image_width,
     }
 }
 
-/* Draw disc using Midpoint Circle Algorithm. Using this for MaxiCode rather than `draw_circle()` because it gives a
- * flatter circumference with no single pixel peaks, similar to Figures J3 and J6 in ISO/IEC 16023:2000.
+/* Draw disc using Midpoint Circle Algorithm. Using this for MaxiCode rather than `draw_dotty_discs()` because it
+ * gives a flatter circumference with no single pixel peaks, similar to Figures J3 and J6 in ISO/IEC 16023:2000.
  * Following adapted from `plotCircle()` in https://zingl.github.io/bresenham.c */
 static void draw_mp_circle(unsigned char *pixelbuf, const int image_width, const int image_height,
             const int x0, const int y0, int r, const int fill) {
@@ -908,7 +1014,6 @@ static int plot_raster_maxicode(struct zint_symbol *symbol, const int rotate_ang
 static int plot_raster_dotty(struct zint_symbol *symbol, const int rotate_angle, const int file_type) {
     float scaler = 2 * symbol->scale;
     unsigned char *scaled_pixelbuf;
-    int r, i;
     int scale_width, scale_height;
     size_t scale_size;
     int error_number = 0;
@@ -955,15 +1060,10 @@ static int plot_raster_dotty(struct zint_symbol *symbol, const int rotate_angle,
     memset(scaled_pixelbuf, DEFAULT_PAPER, scale_size);
 
     /* Plot the body of the symbol to the pixel buffer */
-    for (r = 0; r < symbol->rows; r++) {
-        int row_si = (int) (r * scaler + yoffset_si + dot_offset_s);
-        for (i = 0; i < symbol->width; i++) {
-            if (z_module_is_set(symbol, r, i)) {
-                draw_circle(scaled_pixelbuf, scale_width, scale_height,
-                            (int) (i * scaler + xoffset_si + dot_offset_s),
-                            row_si, dot_radius_si, DEFAULT_INK);
-            }
-        }
+    if (!draw_dotty_discs(symbol, scaled_pixelbuf, scale_width, scale_height, scaler, xoffset_si, yoffset_si,
+                            dot_offset_s, dot_radius_si, scale_size, DEFAULT_INK)) {
+        free(scaled_pixelbuf);
+        return z_errtxt(ZINT_ERROR_MEMORY, symbol, 665, "Insufficient memory for dot buffers");
     }
 
     draw_bind_box(symbol, scaled_pixelbuf, xoffset_si, yoffset_si, symbol_height_si, dot_overspill_si,

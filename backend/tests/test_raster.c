@@ -3440,6 +3440,7 @@ static void test_hrt_content_segs(const testCtx *const p_ctx) {
 #define RAST_FAIL_ID_DOTTY_SCALED   6
 #define RAST_FAIL_ID_PIXELBUF       7
 #define RAST_FAIL_ID_SCALED         8
+#define RAST_FAIL_ID_DOTTY_DISCS    9
 
 INTERNAL void zint_test_raster_set_fail(const int id, const int at);
 
@@ -3468,6 +3469,7 @@ static void test_alloc(const testCtx *const p_ctx) {
         /*  5*/ { BARCODE_DATAMATRIX, BARCODE_DOTTY_MODE, NULL, 0.0f, 0, "123", ZINT_ERROR_MEMORY, { 1, 0, 0, 0, 0, 0 }, 1, RAST_FAIL_ID_DOTTY_SCALED },
         /*  6*/ { BARCODE_CODE128, -1, NULL, 0.0f, 0, "123", ZINT_ERROR_MEMORY, { 1, 0, 0, 0, 0, 0 }, 1, RAST_FAIL_ID_PIXELBUF },
         /*  7*/ { BARCODE_CODE128, -1, NULL, 1.75f, 0, "123", ZINT_ERROR_MEMORY, { 1, 0, 0, 0, 0, 0 }, 1, RAST_FAIL_ID_SCALED },
+        /*  8*/ { BARCODE_DATAMATRIX, BARCODE_DOTTY_MODE, NULL, 0.0f, 0, "123", ZINT_ERROR_MEMORY, { 1, 0, 0, 0, 0, 0 }, 1, RAST_FAIL_ID_DOTTY_DISCS },
     };
     const int data_size = ARRAY_SIZE(data);
     int i, length, ret;
@@ -3730,6 +3732,150 @@ static void test_text_gap_overflow(const testCtx *const p_ctx) {
     testFinish();
 }
 
+/* Dotty mode with large `dot_size`, where neighbouring dots overlap heavily. Drawing each dot separately took
+   O(dots * r²), e.g. ~22s for a 32x32 Data Matrix with dot_size 20 & scale 200; check the bitmap is the expected
+   size and has both ink and paper (htcom-code/zint#1) */
+static void test_dotty_large_dots(const testCtx *const p_ctx) {
+    int debug = p_ctx->debug;
+
+    struct item {
+        int symbology;
+        int option_2;
+        float dot_size;
+        float scale;
+        const char *data;
+        int expected_rows;
+        int expected_width;
+        int expected_bitmap_width;
+        int expected_bitmap_height;
+    };
+    /* s/\/\*[ 0-9]*\*\//\=printf("\/\*%3d*\/", line(".") - line("'<")): */
+    static const struct item data[] = {
+        /*  0*/ { BARCODE_DATAMATRIX, 10, 20.0f, 2.0f, "1234567890", 32, 32, 204, 204 },
+        /*  1*/ { BARCODE_DATAMATRIX, 10, 20.0f, 10.0f, "1234567890", 32, 32, 1020, 1020 },
+        /*  2*/ { BARCODE_DATAMATRIX, 10, 1.5f, 3.0f, "1234567890", 32, 32, 195, 195 },
+        /*  3*/ { BARCODE_QRCODE, -1, 20.0f, 5.0f, "A123", 21, 21, 400, 400 },
+    };
+    const int data_size = ARRAY_SIZE(data);
+    int i, length, ret;
+    struct zint_symbol *symbol = NULL;
+
+    testStartSymbol(p_ctx->func_name, &symbol);
+
+    for (i = 0; i < data_size; i++) {
+        int x, y, set_cnt;
+
+        if (testContinue(p_ctx, i)) continue;
+
+        symbol = ZBarcode_Create();
+        assert_nonnull(symbol, "Symbol not created\n");
+
+        length = testUtilSetSymbol(symbol, data[i].symbology, -1 /*input_mode*/, -1 /*eci*/, -1 /*option_1*/,
+                    data[i].option_2, -1 /*option_3*/, BARCODE_DOTTY_MODE, data[i].data, -1, debug);
+        symbol->dot_size = data[i].dot_size;
+        symbol->scale = data[i].scale;
+
+        ret = ZBarcode_Encode(symbol, TCU(data[i].data), length);
+        assert_zero(ret, "i:%d ZBarcode_Encode ret %d != 0 (%s)\n", i, ret, symbol->errtxt);
+        assert_equal(symbol->rows, data[i].expected_rows, "i:%d symbol->rows %d != %d\n",
+                    i, symbol->rows, data[i].expected_rows);
+        assert_equal(symbol->width, data[i].expected_width, "i:%d symbol->width %d != %d\n",
+                    i, symbol->width, data[i].expected_width);
+
+        ret = ZBarcode_Buffer(symbol, 0);
+        assert_zero(ret, "i:%d ZBarcode_Buffer ret %d != 0 (%s)\n", i, ret, symbol->errtxt);
+        assert_nonnull(symbol->bitmap, "i:%d symbol->bitmap NULL\n", i);
+        assert_equal(symbol->bitmap_width, data[i].expected_bitmap_width, "i:%d bitmap_width %d != %d\n",
+                    i, symbol->bitmap_width, data[i].expected_bitmap_width);
+        assert_equal(symbol->bitmap_height, data[i].expected_bitmap_height, "i:%d bitmap_height %d != %d\n",
+                    i, symbol->bitmap_height, data[i].expected_bitmap_height);
+
+        /* Some ink and some paper */
+        set_cnt = 0;
+        for (y = 0; y < symbol->bitmap_height; y++) {
+            for (x = 0; x < symbol->bitmap_width; x++) {
+                const unsigned char *rgb = symbol->bitmap + ((size_t) y * symbol->bitmap_width + x) * 3;
+                set_cnt += rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 0;
+            }
+        }
+        assert_nonzero(set_cnt, "i:%d no ink\n", i);
+        assert_nonzero(set_cnt < symbol->bitmap_width * symbol->bitmap_height, "i:%d all ink\n", i);
+
+        ZBarcode_Delete(symbol);
+    }
+
+    testFinish();
+}
+
+static void test_perf_dotty(const testCtx *const p_ctx) {
+    int debug = p_ctx->debug;
+
+    struct item {
+        int symbology;
+        int option_2;
+        float dot_size;
+        float scale;
+        const char *data;
+        const char *comment;
+    };
+    static const struct item data[] = {
+        /*  0*/ { BARCODE_DATAMATRIX, 10, 0.8f, 10.0f, "1234567890", "DM 32x32 dot_size 0.8, scale 10" },
+        /*  1*/ { BARCODE_DATAMATRIX, 10, 20.0f, 10.0f, "1234567890", "DM 32x32 dot_size 20, scale 10" },
+        /*  2*/ { BARCODE_DATAMATRIX, 10, 20.0f, 20.0f, "1234567890", "DM 32x32 dot_size 20, scale 20" },
+    };
+    const int data_size = ARRAY_SIZE(data);
+    int i, length, ret;
+    struct zint_symbol *symbol;
+
+    clock_t start;
+    clock_t total_buffer = 0;
+    clock_t diff_buffer;
+    int comment_max = 0;
+
+    if (!(debug & ZINT_DEBUG_TEST_PERFORMANCE)) { /* -d 256 */
+        return;
+    }
+
+    for (i = 0; i < data_size; i++) if ((int) strlen(data[i].comment) > comment_max) comment_max = (int) strlen(data[i].comment);
+
+    printf("Iterations %d\n", TEST_PERF_ITERATIONS);
+
+    for (i = 0; i < data_size; i++) {
+        int j;
+
+        if (testContinue(p_ctx, i)) continue;
+
+        diff_buffer = 0;
+
+        for (j = 0; j < TEST_PERF_ITERATIONS; j++) {
+            symbol = ZBarcode_Create();
+            assert_nonnull(symbol, "Symbol not created\n");
+
+            length = testUtilSetSymbol(symbol, data[i].symbology, -1 /*input_mode*/, -1 /*eci*/, -1 /*option_1*/,
+                        data[i].option_2, -1 /*option_3*/, BARCODE_DOTTY_MODE, data[i].data, -1, debug);
+            symbol->dot_size = data[i].dot_size;
+            symbol->scale = data[i].scale;
+
+            ret = ZBarcode_Encode(symbol, TCU(data[i].data), length);
+            assert_zero(ret, "i:%d ZBarcode_Encode ret %d != 0 (%s)\n", i, ret, symbol->errtxt);
+
+            start = clock();
+            ret = ZBarcode_Buffer(symbol, 0 /*rotate_angle*/);
+            diff_buffer += clock() - start;
+            assert_zero(ret, "i:%d ZBarcode_Buffer ret %d != 0 (%s)\n", i, ret, symbol->errtxt);
+
+            ZBarcode_Delete(symbol);
+        }
+
+        printf("%*s: buffer % 8gms\n", comment_max, data[i].comment, TEST_PERF_TIME(diff_buffer));
+
+        total_buffer += diff_buffer;
+    }
+    if (p_ctx->index == -1) {
+        printf("%*s: buffer % 8gms\n", comment_max, "totals", TEST_PERF_TIME(total_buffer));
+    }
+}
+
 int main(int argc, char *argv[]) {
 
     testFunction funcs[] = { /* name, func */
@@ -3754,6 +3900,8 @@ int main(int argc, char *argv[]) {
         { "test_alloc", test_alloc },
         { "test_plot_raster", test_plot_raster },
         { "test_perf_scale", test_perf_scale },
+        { "test_dotty_large_dots", test_dotty_large_dots },
+        { "test_perf_dotty", test_perf_dotty },
     };
 
     testRun(argc, argv, funcs, ARRAY_SIZE(funcs));
